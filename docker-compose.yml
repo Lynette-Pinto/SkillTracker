@@ -1,0 +1,220 @@
+networks:
+  app_net:
+    driver: bridge
+
+volumes:
+  skill-tracker-mysql_data:
+  redis_data:
+  rabbitmq_data:
+  rabbitmq_log:
+
+x-backend-env: &backend-env
+  SPRING_PROFILES_ACTIVE: default
+  MYSQL_HOST: mysql
+  DB_HOST: mysql
+  DB_USER: ${MYSQL_USER:-dev}
+  DB_PASSWORD: ${MYSQL_PASSWORD:-password}
+  DB_DB: ${MYSQL_DATABASE:-skill_rating}
+  DB_PORT: 3306
+  SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-skill_rating}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC"
+  SPRING_DATASOURCE_USERNAME: ${MYSQL_USER:-dev}
+  SPRING_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD:-password}
+
+services:
+  # ----------------------- SQL -----------------------
+  mysql:
+    image: mysql:8.0.31
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-mysql
+    hostname: ${DOCKER_CONTAINER_NAME:-skill-tracker}-mysql
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-password}
+      MYSQL_USER: ${MYSQL_USER:-dev}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-password}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-skill_rating}
+    volumes:
+      - ./skill-tracker-mysql-init:/docker-entrypoint-initdb.d
+      - skill-tracker-mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_PASSWORD:-password}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks: [app_net]
+
+  redis:
+    image: redis/redis-stack:7.2.0-v6
+    container_name: skill-tracker-redis
+    hostname: skill-tracker-redis
+    environment:
+      - REDIS_ARGS=--save 20 1
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    networks: [app_net]
+
+  rabbitmq:
+    image: rabbitmq:3.12.9-management-alpine
+    container_name: skill-tracker-rabbitmq
+    hostname: skill-tracker-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-user}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-password}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - rabbitmq_log:/var/log/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+    networks: [app_net]
+
+  # ------------------- Liquibase (one-shot) -------------------
+  liquibase:
+    image: ${DOCKER_HUB_REPO_BE:-skill-tracker-back-end}-liquibase:${DOCKER_IMAGE_TAG:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-liquibase
+    hostname: skill-tracker-liquibase
+    env_file: [.env]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - /var/skill-tracker/logs/liquibase:/app/logs
+    restart: "no"
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks: [app_net]
+
+  # ----------------------- Backend (internal only; no host ports) -----------------------
+  api-gateway:
+    image: ${DOCKER_HUB_REPO_BE:-skill-tracker-back-end}-api-gateway:${DOCKER_IMAGE_TAG:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-api-gateway
+    env_file: [.env]
+    environment:
+      <<: *backend-env
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+    depends_on:
+      liquibase:
+        condition: service_completed_successfully
+      uam:
+        condition: service_started
+    volumes:
+      - /var/skill-tracker/logs/api-gateway:/app/logs
+    restart: always
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks:
+      app_net:
+        aliases:
+          - skill-tracker-api-gateway
+
+  auth:
+    image: ${DOCKER_HUB_REPO_BE:-skill-tracker-back-end}-auth:${DOCKER_IMAGE_TAG:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-auth
+    env_file: [.env]
+    environment: *backend-env
+    depends_on:
+      liquibase:
+        condition: service_completed_successfully
+    volumes:
+      - /var/skill-tracker/logs/auth:/app/logs
+      - /var/skill-tracker/.ver:/var/skill-tracker/.ver
+    restart: always
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks: [app_net]
+
+  uam:  # user-access-management
+    image: ${DOCKER_HUB_REPO_BE:-skill-tracker-back-end}-user-access-management:${DOCKER_IMAGE_TAG:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-uam
+    env_file: [.env]
+    environment:
+      <<: *backend-env
+      SERVER_PORT: 8085
+    depends_on:
+      liquibase:
+        condition: service_completed_successfully
+    volumes:
+      - /var/skill-tracker/logs/user-access-management:/app/logs
+    restart: always
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks:
+      app_net:
+        aliases:
+          - user-access-management
+          - skill-tracker-uam
+          - skill-tracker-user-access-management
+
+  rating:
+    image: ${DOCKER_HUB_REPO_BE:-skill-tracker-back-end}-rating:${DOCKER_IMAGE_TAG:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-rating
+    env_file: [.env]
+    environment: *backend-env
+    depends_on:
+      liquibase:
+        condition: service_completed_successfully
+    volumes:
+      - /var/skill-tracker/logs/rating:/app/logs
+    restart: always
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks: [app_net]
+
+  notification:
+    image: ${DOCKER_HUB_REPO_BE:-skill-tracker-back-end}-notification:${DOCKER_IMAGE_TAG:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-notification
+    env_file: [.env]
+    environment:
+      <<: *backend-env
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_PORT: 5672
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-user}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-password}
+    depends_on:
+      liquibase:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - /var/skill-tracker/logs/notification:/app/logs
+    restart: always
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks: [app_net]
+
+  #----------------------- UI (only public port) -----------------------
+  ui:
+    image: ${DOCKER_HUB_REPO_UI:-skill-tracker}-ui:${DOCKER_IMAGE_TAG_UI:-1.0}
+    container_name: ${DOCKER_CONTAINER_NAME:-skill-tracker}-ui
+    hostname: skill-tracker-ui
+    ports:
+      - "81:81"
+    depends_on:
+      api-gateway:
+        condition: service_started
+      auth:
+        condition: service_started
+      uam:
+        condition: service_started
+      rating:
+        condition: service_started
+      notification:
+        condition: service_started
+    volumes:
+      - /var/skill-tracker/logs/ui:/var/log/nginx
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options: { max-size: "500m", max-file: "1" }
+    networks: [app_net]
